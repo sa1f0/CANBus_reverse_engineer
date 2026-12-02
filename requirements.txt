@@ -1,0 +1,4 @@
+python-can>=4.6,<5
+cantools>=45.3,<46
+numpy>=1.24,<3
+rich>=13,<16
