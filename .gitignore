@@ -15,3 +15,5 @@ dist/
 .coverage.*
 htmlcov/
 discovered.dbc
+truth.json
+live_ref.csv

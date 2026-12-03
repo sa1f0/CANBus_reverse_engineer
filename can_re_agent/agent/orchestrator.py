@@ -96,21 +96,23 @@ class DiscoveryReport:
 class Trial:
     name: str
     instruction: str
-    signature: Sig | None = None
+    signatures: tuple[Sig, ...] = ()
     channel: str = ""
     unit: str = ""
     requires: str = ""
 
 
 GUIDED = (
-    Trial("door_open", "Open one closed door, hold it open, then close it.", Sig.STEP_AND_HOLD),
-    Trial("lock", "With doors closed, activate lock once.", Sig.BRIEF_PULSE, requires="door_open"),
-    Trial("unlock", "Activate unlock once.", Sig.BRIEF_PULSE, requires="door_open"),
-    Trial("left_blinker", "Operate only the LEFT indicator for three cycles, then turn it off.", Sig.PERIODIC_TOGGLE),
-    Trial("right_blinker", "Operate only the RIGHT indicator for three cycles, then turn it off.", Sig.PERIODIC_TOGGLE),
-    Trial("brake_switch", "Press and hold the brake, then release.", Sig.STEP_AND_HOLD),
+    Trial("door_open", "Open one closed door, hold it open, then close it.", (Sig.STEP_AND_HOLD,)),
+    Trial("lock", "With doors closed, activate lock once.", (Sig.BRIEF_PULSE,)),
+    Trial("unlock", "Activate unlock once.", (Sig.BRIEF_PULSE,)),
+    Trial("left_blinker", "Operate only the LEFT indicator for three cycles, then turn it off.",
+          (Sig.PERIODIC_TOGGLE, Sig.STEP_AND_HOLD)),
+    Trial("right_blinker", "Operate only the RIGHT indicator for three cycles, then turn it off.",
+          (Sig.PERIODIC_TOGGLE, Sig.STEP_AND_HOLD)),
+    Trial("brake_switch", "Press and hold the brake, then release.", (Sig.STEP_AND_HOLD,)),
     Trial("gear_selector", "With the vehicle secured and brake held, select the permitted gear states, "
-          "pausing at each and finishing in neutral.", Sig.STEP_AND_HOLD, requires="brake_switch"),
+          "pausing at each and finishing in neutral.", (Sig.STEP_AND_HOLD,), requires="brake_switch"),
     Trial("neutral_rpm", "While stationary in neutral, vary engine RPM and return to idle.",
           channel="engine_rpm", unit="rpm", requires="gear_selector"),
     Trial("steering", "While stationary, sweep steering in both directions and return to center.",
@@ -144,7 +146,7 @@ def _switch_fields(trial, frames, baseline, event):
     fields = []
     for m in match_discrete(frames, baseline, event):
         gear = trial.name == "gear_selector"
-        if m.signature_type != trial.signature or (m.bit_length > 1) != gear:
+        if m.signature_type not in trial.signatures or (m.bit_length > 1) != gear:
             continue
         f = SignalField(m.message_key, m.start_bit, m.bit_length, "little_endian", False, 1, 0, m.confidence)
         t, values = f.series(frames)
@@ -313,8 +315,9 @@ class Orchestrator:
                 if not fields:
                     sweep_issue = "Retry did not reproduce any of the original candidate fields"
             if not fields:
+                signatures = " or ".join(signature.value for signature in trial.signatures)
                 reason = sweep_issue or (f"No corroborated sweep against {trial.channel}" if trial.channel else
-                                         f"No expected {trial.signature.value} transition after the prompt")
+                                         f"No expected {signatures} transition after the prompt")
             elif len(fields) > 1:
                 locations = ", ".join(f"{f.message_key.arbitration_id:#x}/bit {f.start_bit}" for f in fields)
                 reason = f"Confounded {trial.name} candidates at {locations}"

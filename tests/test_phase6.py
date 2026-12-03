@@ -30,6 +30,11 @@ class Replay:
             if action == "confounded":
                 door = demo_measurements("door_open", t, base)
                 return replace(door, brake_pressed=door.door_open)
+            if action in ("steady_left", "steady_right"):
+                idle = demo_measurements("idle", t, base)
+                active = 2.2 < t < 5.4
+                return replace(idle, left_blinker_on=active and action == "steady_left",
+                               right_blinker_on=active and action == "steady_right")
             return demo_measurements(action, t, base)
 
         samples = list(iter_mock_samples(17, count, start, scenario=scenario))
@@ -128,14 +133,26 @@ class PhaseSixTests(unittest.TestCase):
         report = replay.stationary()
         calls = [name for name, _ in replay.calls]
         self.assertEqual(calls.count("door_open"), 2)
-        self.assertNotIn("lock", calls)
-        self.assertNotIn("unlock", calls)
+        self.assertEqual(calls.count("lock"), 1)
+        self.assertEqual(calls.count("unlock"), 1)
         self.assertIn("No expected", report.flagged["door_open"].reasons[0])
-        self.assertIn("prerequisite", report.flagged["lock"].reasons[0])
+        self.assertIn("lock", report.high_confidence)
+        self.assertIn("unlock", report.high_confidence)
         for side in ("left_blinker", "right_blinker"):
             self.assertEqual(calls.count(side), 2)
             self.assertIn("isolation failed", " ".join(report.flagged[side].reasons))
         self.assertIn("neutral state", " ".join(report.flagged["neutral_rpm"].reasons))
+
+    def test_steady_blinkers_still_require_opposite_side_isolation(self):
+        for right, isolated in (("steady_right", True), ("steady_left", False)):
+            with self.subTest(right=right):
+                replay = Replay({"left_blinker": "steady_left", "right_blinker": right})
+                report = replay.stationary()
+                for name, bit in (("left_blinker", 11), ("right_blinker", 12)):
+                    if isolated:
+                        self.assertEqual(report.high_confidence[name].candidate.start_bit, bit)
+                    else:
+                        self.assertIn("isolation failed", " ".join(report.flagged[name].reasons))
 
     def test_passive_checks_reject_opposite_longitudinal_acceleration(self):
         replay = Replay()

@@ -32,6 +32,46 @@ The checks stream seeded CAN frames through `python-can`'s in-process virtual bu
 
 `iter_mock_samples(seed=42)` yields CAN frames and synchronized ground truth at about 20 samples per second. The scenario includes idle RPM jitter, brake and gear holds, brief door-lock pulses, and separate left and right blinker sequences. Three seeded CAN IDs carry motion, status with a rolling counter and checksum, and a static payload. The motion frame includes unsigned 16-bit big-endian speed and signed 16-bit little-endian steering angle. The steering angle crosses zero during motion and drives the simulated IMU yaw rate.
 
+## Discover and grade the standalone virtual vehicle on Linux
+
+From the project root, install the Python requirements as above. Bring up a Linux virtual CAN interface (requires `iproute2` and the kernel `vcan` module).
+
+```bash
+sudo modprobe vcan
+ip link show vcan0 >/dev/null 2>&1 || sudo ip link add dev vcan0 type vcan
+sudo ip link set up vcan0
+.venv/bin/python -m can_re_agent.sim.vcan_car --channel vcan0 --reference-csv live_ref.csv --truth-out truth.json
+```
+
+Keep the simulator running. Add `--seed 42` to reproduce a layout. Each launch writes the grading key and appends timestamped sensor readings to the CSV. A fresh CSV includes independent engine RPM, throttle percentage, and steering angle after the speed and IMU columns. The simulator also supports four-column reference files. Interactive control uses a Linux terminal. With redirected input it transmits idle traffic. The `virtual` backend connects endpoints inside one Python process for tests.
+
+In a second terminal, run discovery. The larger buffer accommodates a full motion window at the simulator's 470–520 frames per second.
+
+```bash
+.venv/bin/python -m can_re_agent.main discover --channel vcan0 --countdown 5 --reference-csv live_ref.csv --capacity 20000 --output discovered.dbc
+```
+
+Leave the controls at idle during baseline capture. For each countdown, press Enter in discovery and perform the requested action in the simulator at Go.
+
+| Key | Action |
+| --- | --- |
+| D | Toggle the door open or closed |
+| L / U | Lock or unlock with a 200 ms pulse |
+| Left / Right | Toggle the selected blinker. Press the same arrow again to turn it off |
+| B | Toggle the brake |
+| G | Cycle P → R → N → D → P. Pause at each requested state and finish the gear trial in N |
+| R / S | Rev the engine in neutral / sweep the steering through center |
+| A | Start the 20-second acceleration, turning, and braking maneuver at the passive-capture prompt |
+| Q | Quit the simulator |
+
+After the DBC is written, grade it against the key from that simulator session.
+
+```bash
+.venv/bin/python -m can_re_agent.main grade --dbc discovered.dbc --truth truth.json
+```
+
+The score counts exact recoveries among the eleven named signals. Each requires a unique active signal, the correct standard CAN ID, start bit, width, byte order, signedness, scale and offset. Scale and offset comparisons allow floating-point roundoff (relative and absolute tolerance `1e-9`). For a zero truth offset, the table shows absolute error when the offset differs. Byte order counts even on single-bit signals, where either order can produce identical wire data. A calibrated decoder can also score a mismatch when the captured values never exercised the full field width.
+
 ## Discover a DBC from randomized ICSim on Linux
 
 1. On Ubuntu or Debian, install the dependencies in a desktop session. Run these commands from the project root. [ICSim build instructions](https://github.com/zombieCraig/ICSim#compiling)
@@ -76,6 +116,8 @@ read -r -p 'Seed printed by ICSim: ' SEED
 ```
 
 Perform each supported action in the controls window, then return to the discovery terminal and press `y`. Press Enter or `n` for unsupported trials. For each blinker, hold the corresponding arrow in the controls window for three complete cycles, then release it. Stock ICSim reports persistent door-lock states, which may remain flagged by the guided door and pulse trials. The command compiles and verifies the DBC, prints the verified and flagged counts, and opens the live dashboard on the same bus. Press Ctrl+C to exit it. [ICSim control logic](https://github.com/zombieCraig/ICSim/blob/master/controls.c)
+
+Add `--countdown 4` to arm each guided trial with Enter or skip it with `s`. Switch to the controls during the three-second countdown. The trial starts at Go and confirms automatically after four seconds of capture.
 
 Add `--prior ref.dbc` to check discoveries against a reference DBC. Add `--reference-csv ref.csv --motion-seconds 20` to capture a passive speed sweep after the stationary trials. Start the simulated sweep when the terminal announces passive capture. The CSV should contain independent speed and IMU samples taken during that window. Without it, discovery ends after the stationary trials and velocity remains unavailable.
 

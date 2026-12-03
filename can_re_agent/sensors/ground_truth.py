@@ -4,10 +4,11 @@ Live sources supply Unix timestamps. Replay sources preserve the capture clock,
 and replay prompts can use that clock through the injectable clock function.
 """
 
+import math
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import time
+from time import sleep, time
 from typing import Literal, cast
 
 from cantools.database import load_file
@@ -68,30 +69,52 @@ class UserConfirmation:
 
 
 class UserPromptAdapter:
-    """Capture the CLI prompt and affirmative response times for a guided action."""
+    """Timestamp a manual confirmation or a capture started by a countdown."""
 
     def __init__(
         self,
         *,
         read_input: Callable[[str], str] | None = None,
         clock: Callable[[], float] = time,
+        countdown: float | None = None,
+        delay: Callable[[float], None] = sleep,
     ) -> None:
+        if countdown is not None and (not math.isfinite(countdown) or countdown <= 0):
+            raise ValueError("countdown capture duration must be finite and positive")
         self._read_input = input if read_input is None else read_input
         self._clock = clock
+        self._countdown = countdown
+        self._delay = delay
 
     def confirm(self, action: str, instruction: str) -> UserConfirmation | None:
-        """Return a confirmation for y/yes, or None for any other response or EOF."""
+        """Return the action window, or None when the trial is skipped."""
         prompted_at = self._clock()
         try:
-            answer = self._read_input(f"{instruction}\nAction complete? [y/N] ")
+            if self._countdown is None:
+                answer = self._read_input(f"{instruction}\nAction complete? [y/N] ")
+                if answer.strip().casefold() not in {"y", "yes"}:
+                    return None
+            else:
+                while True:
+                    answer = self._read_input(f"{instruction}\nPress Enter to start or s to skip: ").strip().casefold()
+                    if answer == "s":
+                        return None
+                    if not answer:
+                        break
+                for remaining in (3, 2, 1):
+                    print(remaining, flush=True)
+                    self._delay(1)
+                prompted_at = self._clock()
+                print(f"Go. Capturing for {self._countdown:g}s.", flush=True)
+                self._delay(self._countdown)
         except EOFError:
-            return None
-        if answer.strip().casefold() not in {"y", "yes"}:
             return None
 
         confirmed_at = self._clock()
         if confirmed_at < prompted_at:
             raise ValueError("confirmation clock moved backwards")
+        if self._countdown is not None:
+            print("Capture complete.", flush=True)
         return UserConfirmation(action, prompted_at, confirmed_at)
 
 

@@ -1,11 +1,9 @@
 """Capture, discover, compile, and verify CAN signals."""
 
 import argparse
-import csv
 import math
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 import can
@@ -21,6 +19,8 @@ from can_re_agent.ingestion.mock_bus import MockGear, iter_mock_samples
 from can_re_agent.sensors.ground_truth import (
     IMUSample, IMUStream, PriorLoader, SpeedSample, SpeedStream, UserPromptAdapter, streams_from_mock,
 )
+from can_re_agent.sensors.reference_csv import REFERENCE_HEADER, open_reference, read_samples
+from can_re_agent.sim.grading import grade
 
 
 def _discover_mock():
@@ -99,38 +99,10 @@ def _demo(output: Path, rate: float) -> int:
     return 0
 
 
-REFERENCE_HEADER = ["timestamp", "speed_mps", "longitudinal_accel_mps2", "yaw_rate_deg_s"]
-
-
-def _read_reference_rows(stream, now, *, since=None):
-    """Read timestamped CSV rows due now, leaving incomplete or future rows queued."""
-    while stream is not None:
-        position = stream.tell()
-        line = stream.readline()
-        if not line.endswith("\n"):
-            stream.seek(position)
-            return
-        if not line.strip():
-            continue
-        timestamp, speed, accel, yaw = map(float, next(csv.reader([line])))
-        if not all(math.isfinite(value) for value in (timestamp, speed, accel, yaw)):
-            raise ValueError("reference CSV values must be finite numbers")
-        if timestamp > now:
-            stream.seek(position)
-            return
-        if timestamp >= (now - 1 if since is None else since):
-            yield SpeedSample(timestamp, speed), IMUSample(timestamp, accel, yaw)
-
-
-@contextmanager
-def _open_reference(path):
-    if path is None:
-        yield None
-        return
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        if next(csv.reader([stream.readline()])) != REFERENCE_HEADER:
-            raise ValueError(f"reference CSV header must be {','.join(REFERENCE_HEADER)}")
-        yield stream
+def _read_reference_rows(stream, now, *, since=None, columns=len(REFERENCE_HEADER)):
+    for row in read_samples(stream, columns, now, now - 1 if since is None else since):
+        yield (SpeedSample(row.timestamp, row.speed_mps),
+               IMUSample(row.timestamp, row.longitudinal_accel_mps2, row.yaw_rate_deg_s))
 
 
 def _check_receiver(notifier):
@@ -138,14 +110,14 @@ def _check_receiver(notifier):
         raise RuntimeError(f"CAN receiver failed: {notifier.exception}")
 
 
-def _live_updates(listener, notifier, seconds, reference):
+def _live_updates(listener, notifier, seconds, reference, columns):
     deadline = time.monotonic() + seconds if seconds is not None else math.inf
     latest_speed = latest_imu = None
     while True:
         _check_receiver(notifier)
         now = time.time()
         inertial = []
-        for latest_speed, latest_imu in _read_reference_rows(reference, now):
+        for latest_speed, latest_imu in _read_reference_rows(reference, now, columns=columns):
             inertial.append(latest_imu)
         if latest_imu is not None and now - latest_imu.timestamp <= 1 and not inertial:
             inertial.append(latest_imu)
@@ -163,10 +135,10 @@ def _live(args) -> int:
         return 1
     dashboard = TelemetryDashboard(args.dbc)
     listener = CanListener(args.capacity)
-    with _open_reference(args.reference_csv) as reference:
+    with open_reference(args.reference_csv) as (reference, columns):
         with can.Bus(interface="socketcan", channel=args.channel, fd=True, ignore_config=True) as bus:
             with can.Notifier(bus, [listener], timeout=RECEIVE_TIMEOUT_S) as notifier:
-                run_dashboard(dashboard, _live_updates(listener, notifier, args.seconds, reference))
+                run_dashboard(dashboard, _live_updates(listener, notifier, args.seconds, reference, columns))
     if dashboard.decoded_frames == 0:
         print("No frames matched the DBC's CAN identifiers and frame formats.", file=sys.stderr)
         return 1
@@ -181,14 +153,14 @@ def _discover(args) -> int:
     listener = CanListener(args.capacity)
     bus_options = {} if virtual else {"fd": True}
     interface = "virtual" if virtual else "socketcan"
-    with _open_reference(args.reference_csv) as reference:
+    with open_reference(args.reference_csv) as (reference, columns):
         with can.Bus(interface=interface, channel=args.channel, ignore_config=True, **bus_options) as bus:
             with can.Notifier(bus, [listener], timeout=RECEIVE_TIMEOUT_S) as notifier:
-                _discover_session(args, listener, notifier, reference, prior)
+                _discover_session(args, listener, notifier, reference, columns, prior)
     return 0
 
 
-def _discover_session(args, listener, notifier, reference, prior):
+def _discover_session(args, listener, notifier, reference, columns, prior):
     def wait_until(timestamp):
         while True:
             _check_receiver(notifier)
@@ -198,29 +170,41 @@ def _discover_session(args, listener, notifier, reference, prior):
             time.sleep(min(0.1, remaining))
 
     last_speed = None
+    recent_samples = []
+    last_poll = time.time() - 1
 
     def stationary():
-        nonlocal last_speed
+        nonlocal last_speed, last_poll, recent_samples
         _check_receiver(notifier)
         now = time.time()
-        for speed, _ in _read_reference_rows(reference, now):
-            last_speed = speed
+        recent_samples = list(read_samples(reference, columns, now, last_poll))
+        last_poll = now
+        if recent_samples:
+            last_speed = recent_samples[-1]
         # Without a fresh independent measurement the operator keeps the simulator stationary.
         return last_speed is None or now - last_speed.timestamp > 1 or abs(last_speed.speed_mps) <= 0.5
 
     agent = Orchestrator(listener, prior=prior, wait_until=wait_until)
     print(f"Keep the simulator stationary and controls untouched for {args.idle_seconds:g}s of idle capture.",
           flush=True)
-    print("During the guided trials, answer y when complete or press Enter or n to skip.", flush=True)
+    if args.countdown is None:
+        print("During the guided trials, answer y when complete or press Enter or n to skip.", flush=True)
+    else:
+        print("Press Enter to arm each trial or s to skip. Start the action at Go.", flush=True)
     start = time.time()
-    report = agent.run_stationary(start, start + args.idle_seconds, UserPromptAdapter(clock=time.time),
-                                  stationary=stationary)
+    prompts = UserPromptAdapter(
+        clock=time.time, countdown=args.countdown, delay=lambda seconds: wait_until(time.time() + seconds),
+    )
+    report = agent.run_stationary(
+        start, start + args.idle_seconds, prompts, stationary=stationary,
+        reference_window=lambda start, end: (s for s in recent_samples if start <= s.timestamp < end),
+    )
     if reference is not None:
         print(f"Passive capture for {args.motion_seconds:g}s. Run a simulated speed sweep now.", flush=True)
         start = time.time()
         end = start + args.motion_seconds
         wait_until(end)
-        measurements = [(speed, imu) for speed, imu in _read_reference_rows(reference, end, since=start)
+        measurements = [(speed, imu) for speed, imu in _read_reference_rows(reference, end, since=start, columns=columns)
                         if speed.timestamp < end]
         report = agent.run_passive(start, end, SpeedStream(speed for speed, _ in measurements),
                                    IMUStream(imu for _, imu in measurements))
@@ -228,7 +212,7 @@ def _discover_session(args, listener, notifier, reference, prior):
     compile_dbc(report, args.output)
     print(f"Verified DBC written to {args.output.resolve()}", flush=True)
     print(f"{len(report.high_confidence)} verified, {len(report.flagged)} flagged", flush=True)
-    run_dashboard(TelemetryDashboard(args.output), _live_updates(listener, notifier, args.seconds, reference))
+    run_dashboard(TelemetryDashboard(args.output), _live_updates(listener, notifier, args.seconds, reference, columns))
 
 
 def _capture(channel: str, seconds: float, capacity: int) -> int:
@@ -294,17 +278,21 @@ def main() -> int:
     discover.add_argument("--channel", default=SOCKETCAN_CHANNEL, help="SocketCAN interface or virtual for in-process tests")
     discover.add_argument("--output", type=Path, default=Path("discovered.dbc"))
     discover.add_argument("--idle-seconds", type=float, default=5)
+    discover.add_argument("--countdown", type=float, metavar="SECONDS", help="arm each trial with Enter, then capture for SECONDS after 3-2-1")
     discover.add_argument("--prior", type=Path, help="optional reference DBC checked against discoveries")
     discover.add_argument("--reference-csv", type=Path, help="optional synchronized speed and IMU CSV")
     discover.add_argument("--motion-seconds", type=float, default=20, help="passive capture duration when a CSV is supplied")
     discover.add_argument("--seconds", type=float, help="stop the verifier after this many seconds")
     discover.add_argument("--capacity", type=int, default=FRAME_BUFFER_CAPACITY)
+    grader = commands.add_parser("grade", help="score a discovery DBC against simulator truth")
+    grader.add_argument("--dbc", type=Path, required=True)
+    grader.add_argument("--truth", type=Path, required=True)
     args = parser.parse_args()
 
     if args.command == "demo":
         if not math.isfinite(args.rate) or args.rate < 0:
             demo.error("--rate must be finite and nonnegative")
-    else:
+    elif args.command in ("capture", "live", "discover"):
         bus_parser = {"capture": capture, "live": live, "discover": discover}[args.command]
         if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):
             bus_parser.error("--seconds must be finite and positive")
@@ -314,8 +302,13 @@ def main() -> int:
             for option, duration in (("--idle-seconds", args.idle_seconds), ("--motion-seconds", args.motion_seconds)):
                 if not math.isfinite(duration) or duration <= 0:
                     discover.error(f"{option} must be finite and positive")
+            if args.countdown is not None and (not math.isfinite(args.countdown) or args.countdown <= 0):
+                discover.error("--countdown must be finite and positive")
 
     try:
+        if args.command == "grade":
+            grade(args.dbc, args.truth)
+            return 0
         if args.command == "demo":
             return _demo(args.output, args.rate)
         if args.command == "live":

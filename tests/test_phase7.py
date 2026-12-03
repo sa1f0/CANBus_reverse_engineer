@@ -24,7 +24,7 @@ from can_re_agent.hygiene.baseline import MessageKey
 from can_re_agent.ingestion.can_listener import CanListener
 from can_re_agent.ingestion.mock_bus import iter_mock_samples
 from can_re_agent.main import _discover_mock, _read_reference_rows
-from can_re_agent.sensors.ground_truth import IMUSample, SpeedSample
+from can_re_agent.sensors.ground_truth import IMUSample, SpeedSample, UserConfirmation, UserPromptAdapter
 
 
 class PhaseSevenTests(unittest.TestCase):
@@ -167,15 +167,45 @@ class PhaseSevenTests(unittest.TestCase):
             with self.subTest(reference=with_reference):
                 self._run_virtual_discovery(with_reference)
 
-    def _run_virtual_discovery(self, with_reference):
+    def test_discover_countdown_on_virtual_bus(self):
+        self._run_virtual_discovery(False, countdown=True)
+
+    def test_countdown_timestamps_cover_capture_only_and_skip_is_immediate(self):
+        now = 100.0
+        delays = []
+        answers = iter(("", " S "))
+
+        def respond(_):
+            nonlocal now
+            now += 5  # Time at the keyboard is outside the action window.
+            return next(answers)
+
+        def delay(seconds):
+            nonlocal now
+            delays.append(seconds)
+            now += seconds
+
+        adapter = UserPromptAdapter(read_input=respond, clock=lambda: now, delay=delay, countdown=4)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(adapter.confirm("left", "Hold left"), UserConfirmation("left", 108, 112))
+            self.assertIsNone(adapter.confirm("right", "Hold right"))
+        self.assertEqual(delays, [1, 1, 1, 4])
+        self.assertIn("3\n2\n1\nGo. Capturing for 4s.", output.getvalue())
+
+    def _run_virtual_discovery(self, with_reference, *, countdown=False):
         frames = []
         for tick in range(67):
             timestamp = 100 + tick / 2
-            # ICSim-style indicators emit one frame per half-cycle.
-            value = 1 if tick in (11, 13, 15) else 2 if tick in (27, 29, 31) else 0
+            if countdown:
+                value = 1 if 108.5 <= timestamp <= 112 else 2 if 120 <= timestamp <= 123.5 else 0
+            else:
+                # ICSim-style indicators emit one frame per half-cycle.
+                value = 1 if tick in (11, 13, 15) else 2 if tick in (27, 29, 31) else 0
             frames.append(can.Message(timestamp=timestamp, arbitration_id=0x221,
                                       is_extended_id=False, data=[0, value]))
         argv = ["main", "discover", "--channel", "virtual", "--output", str(self.path), "--seconds", "0.2"]
+        if countdown:
+            argv += ["--countdown", "4"]
         if with_reference:
             reference_path = self.path.with_name("ref.csv")
             prior = self.path.with_name("prior.dbc")
@@ -219,6 +249,8 @@ class PhaseSevenTests(unittest.TestCase):
 
             def respond(instruction):
                 nonlocal now
+                if countdown:
+                    return "" if "LEFT indicator" in instruction or "RIGHT indicator" in instruction else "s"
                 if "LEFT indicator" in instruction:
                     now = 108.7
                     return "y"
@@ -241,11 +273,15 @@ class PhaseSevenTests(unittest.TestCase):
         self.assertEqual({signal.name for signal in message.signals}, {"left_blinker", "right_blinker"})
         self.assertEqual(message.decode(b"\x00\x02"), {"left_blinker": 0, "right_blinker": 1})
         flags = flagged_reasons(dbc)
+        for name in ("door_open", "lock", "unlock"):
+            self.assertIn("User did not confirm this trial", flags[name])
         self.assertIn("User did not confirm this trial", flags["brake_switch"])
         self.assertIn("User did not confirm this trial", flags["steering"])
         self.assertIn("Unresolved prerequisite: brake_switch", flags["gear_selector"])
         self.assertIn("2 verified", output.getvalue())
         self.assertIn("CAN live verifier", output.getvalue())
+        if countdown:
+            self.assertEqual(output.getvalue().count("3\n2\n1\nGo. Capturing for 4s."), 2)
         if with_reference:
             self.assertIn("Passive capture", output.getvalue())
             self.assertTrue(any("scale: observed" in reason for reason in flags["speed"]), flags["speed"])
