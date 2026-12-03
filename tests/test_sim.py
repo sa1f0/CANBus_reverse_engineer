@@ -16,6 +16,10 @@ import can
 from cantools.database import dump_file
 from cantools.database.can import Database
 
+from can_re_agent.agent.orchestrator import Orchestrator
+from can_re_agent.compiler.dbc_builder import compile_dbc
+from can_re_agent.ingestion.can_listener import CanListener
+from can_re_agent.sensors.ground_truth import IMUStream, SpeedStream, UserConfirmation
 from can_re_agent import main
 from can_re_agent.sensors.reference_csv import ReferenceSample, open_reference, read_samples, reference_writer
 from can_re_agent.sim import vcan_car as sim
@@ -113,7 +117,7 @@ class SimulatorTests(unittest.TestCase):
         self.assertLess(min(ref.yaw_rate_deg_s for _, ref in moving), -3)
         for (data, ref), (_, previous) in zip(moving[1:], moving):
             self.assertAlmostEqual((ref.speed_mps - previous.speed_mps) / 0.1,
-                                   ref.longitudinal_accel_mps2, delta=0.08)
+                                   (ref.longitudinal_accel_mps2 + previous.longitudinal_accel_mps2) / 2, delta=0.01)
 
     def test_virtual_cli_exports_synchronized_appendable_reference(self):
         reference, truth = self.directory / "ref.csv", self.directory / "truth.json"
@@ -156,6 +160,65 @@ class SimulatorTests(unittest.TestCase):
                 shift = rpm["start_bit"] if little else 64 - (rpm["start_bit"] ^ 7) - rpm["bit_length"]
                 raw = (int.from_bytes(payload, "little" if little else "big") >> shift) % (1 << rpm["bit_length"])
                 self.assertAlmostEqual(raw * rpm["scale"] + rpm["offset"], ref.engine_rpm, delta=rpm["scale"] / 2)
+
+    def test_randomized_vehicle_discovery_with_25_decoys(self):
+        layout = generate_layout(42)
+        self.assertEqual(len(layout.decoys), 25)
+        vehicle, traffic = sim.Vehicle(), sim.Traffic(layout)
+        listener = CanListener()
+        reference = self.directory / "live_ref.csv"
+        tick = 0
+        scripts = {
+            "door_open": [(20, "d"), (210, "d")], "lock": [(35, "l")], "unlock": [(40, "u")],
+            "left_blinker": [(25, "left"), (315, "left")],
+            "right_blinker": [(25, "right"), (315, "right")],
+            "brake_switch": [(30, "b"), (245, "b")],
+            "neutral_rpm": [(20, "r")], "steering": [(20, "s")],
+        }
+        with (sim.open_bus("virtual") as tx, sim.open_bus("virtual") as rx,
+              reference_writer(reference, require_full=True) as append):
+            def advance(until, actions=()):
+                nonlocal tick
+                controls = dict(actions)
+                while tick < round(until * 100):
+                    elapsed = tick / 100
+                    if tick in controls:
+                        vehicle.control(controls[tick], elapsed)
+                    traffic.transmit(tx, vehicle, tick, elapsed, elapsed, append)
+                    for frame in iter(lambda: rx.recv(0), None):
+                        listener.on_message_received(frame)
+                    tick += 1
+
+            class Prompts:
+                def confirm(self, action, instruction):
+                    start = tick + 200
+                    script = scripts.get(action, [])
+                    if action == "gear_selector":
+                        # Start at park each time. End in neutral after three distinct states.
+                        while vehicle.gear != 0:
+                            vehicle.control("g", tick / 100)
+                        script = [(30, "g"), (105, "g"), (180, "g"), (255, "g"), (330, "g"), (405, "g")]
+                    advance(start / 100 + 5, [(start + dt, key) for dt, key in script])
+                    return UserConfirmation(action, start / 100, tick / 100)
+
+            def window(start, end):
+                with open_reference(reference) as (stream, columns):
+                    return list(read_samples(stream, columns, end, start))
+
+            agent = Orchestrator(listener, wait_until=advance)
+            agent.run_stationary(0, 5, Prompts(), stationary=lambda: True,
+                                 reference_window=window)
+            start = tick / 100
+            advance(start + 20, [(tick, "a")])
+            motion = window(start, start + 20)
+            report = agent.run_passive(start, start + 20, SpeedStream(motion), IMUStream(motion))
+        dbc, truth = self.directory / "discovered.dbc", self.directory / "truth.json"
+        compile_dbc(report, dbc)
+        truth.write_text(json.dumps(layout.truth()))
+        with patch.object(sys, "argv", ["main", "grade", "--dbc", str(dbc), "--truth", str(truth)]):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main.main(), 0)
+        self.assertTrue("11/11 (100.0%)" in output.getvalue(), output.getvalue())
 
     def test_grade_command_scores_exact_missing_and_miscalibrated_signals(self):
         layout = generate_layout(7)

@@ -28,7 +28,7 @@ The seeded replay performs guided discovery and passive motion checks, saves a s
 
 The checks stream seeded CAN frames through `python-can`'s in-process virtual bus into the same listener used by live capture. They check frame order, timestamps, ring buffer eviction, time-window slicing, and alignment between frames and ground truth. [python-can virtual bus documentation](https://python-can.readthedocs.io/en/stable/interfaces/virtual.html)
 
-`CanListener` retains up to 10,000 frames by default, equivalent to 100 seconds at an aggregate rate of 100 frames per second. `slice(t_start, t_end)` returns retained frames in receive order from the half-open timestamp window `[t_start, t_end)`.
+`CanListener` retains up to 100,000 frames by default, equivalent to about 167 seconds at 600 frames per second. `slice(t_start, t_end)` returns retained frames in receive order from the half-open timestamp window `[t_start, t_end)`.
 
 `iter_mock_samples(seed=42)` yields CAN frames and synchronized ground truth at about 20 samples per second. The scenario includes idle RPM jitter, brake and gear holds, brief door-lock pulses, and separate left and right blinker sequences. Three seeded CAN IDs carry motion, status with a rolling counter and checksum, and a static payload. The motion frame includes unsigned 16-bit big-endian speed and signed 16-bit little-endian steering angle. The steering angle crosses zero during motion and drives the simulated IMU yaw rate.
 
@@ -43,12 +43,12 @@ sudo ip link set up vcan0
 .venv/bin/python -m can_re_agent.sim.vcan_car --channel vcan0 --reference-csv live_ref.csv --truth-out truth.json
 ```
 
-Keep the simulator running. Add `--seed 42` to reproduce a layout. Each launch writes the grading key and appends timestamped sensor readings to the CSV. A fresh CSV includes independent engine RPM, throttle percentage, and steering angle after the speed and IMU columns. The simulator also supports four-column reference files. Interactive control uses a Linux terminal. With redirected input it transmits idle traffic. The `virtual` backend connects endpoints inside one Python process for tests.
+Keep the simulator running. Add `--seed 42` to reproduce a layout. Each launch writes the grading key and appends timestamped sensor readings to the CSV. A fresh CSV includes independent engine RPM, throttle percentage, and steering angle after the speed and IMU columns. Use a fresh path when an older file has only four columns. Discovery and live verification can still read those files. Interactive control uses a Linux terminal. With redirected input it transmits idle traffic. The `virtual` backend connects endpoints inside one Python process for tests.
 
-In a second terminal, run discovery. The larger buffer accommodates a full motion window at the simulator's 470–520 frames per second.
+In a second terminal, run discovery. The default buffer accommodates a full motion window at the simulator's 470–520 frames per second.
 
 ```bash
-.venv/bin/python -m can_re_agent.main discover --channel vcan0 --countdown 5 --reference-csv live_ref.csv --capacity 20000 --output discovered.dbc
+.venv/bin/python -m can_re_agent.main discover --channel vcan0 --countdown 5 --reference-csv live_ref.csv --output discovered.dbc
 ```
 
 Leave the controls at idle during baseline capture. For each countdown, press Enter in discovery and perform the requested action in the simulator at Go.

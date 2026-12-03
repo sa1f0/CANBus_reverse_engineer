@@ -142,16 +142,37 @@ def _fit_fields(frames, baseline, references, channel, occupied=()):
     return fields
 
 
-def _switch_fields(trial, frames, baseline, event):
+def _switch_fields(trial, frames, baseline, event, previous=()):
     fields = []
-    for m in match_discrete(frames, baseline, event):
+    matches = [m for m in match_discrete(frames, baseline, event)
+               if m.signature_type in trial.signatures
+               and (m.bit_length > 1) == (trial.name == "gear_selector")]
+    if previous:
+        original = {(p.message_key, p.start_bit, p.bit_length) for p in previous}
+        matches = [m for m in matches if (m.message_key, m.start_bit, m.bit_length) in original]
+
+    def quiet_at_idle(match):
+        profile = baseline.get(match.message_key)
+        if profile is None:
+            return True
+        mask = ((1 << match.bit_length) - 1) << match.start_bit
+        static = int.from_bytes(bytes(b.static_mask for b in profile.bytes), "little")
+        return static & mask == mask
+
+    matches = [m for m in matches if quiet_at_idle(m)]
+    if any(m.signature_type == Sig.PERIODIC_TOGGLE for m in matches):
+        matches = [m for m in matches if m.signature_type == Sig.PERIODIC_TOGGLE]
+    if any(m.returned_to_baseline for m in matches):
+        matches = [m for m in matches if m.returned_to_baseline or m.signature_type == Sig.PERIODIC_TOGGLE]
+    for m in matches:
         gear = trial.name == "gear_selector"
-        if m.signature_type not in trial.signatures or (m.bit_length > 1) != gear:
-            continue
         f = SignalField(m.message_key, m.start_bit, m.bit_length, "little_endian", False, 1, 0, m.confidence)
         t, values = f.series(frames)
-        if gear and len(np.unique(values[t >= event.prompted_at])) < 3:
-            continue
+        if gear:
+            active = values[(t >= event.prompted_at) & (t <= event.confirmed_at)]
+            settled = values[t > event.confirmed_at]
+            if len(np.unique(active)) < 3 or len(np.unique(settled)) > 1:
+                continue
         if not gear and len(values[t < event.prompted_at]) and values[t < event.prompted_at][-1] == 1:
             f = replace(f, scale=-1, offset=1)
         if fields and f.score < fields[0].score - 0.05:
@@ -308,7 +329,8 @@ class Orchestrator:
                     sweep_issue = "Steering reference did not sweep beyond 3 degrees on both sides of zero"
                 fields = [] if sweep_issue else _fit_fields(frames, self.baseline, refs, trial.channel)
             else:
-                fields = _switch_fields(trial, frames, self.baseline, event)
+                fields = _switch_fields(trial, frames, self.baseline, event, previous)
+            # A missed action has no candidate evidence. Intersect every nonempty attempt.
             if previous and fields:
                 previous_layouts = {p.layout for p in previous}
                 fields = [f for f in fields if f.layout in previous_layouts]

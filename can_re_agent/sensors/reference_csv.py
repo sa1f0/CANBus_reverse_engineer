@@ -60,7 +60,7 @@ def read_samples(stream, columns, now, since):
 
 
 @contextmanager
-def reference_writer(path):
+def reference_writer(path, *, require_full=False):
     if path is None:
         yield None
         return
@@ -74,6 +74,8 @@ def reference_writer(path):
                     raise ValueError("reference CSV ends with an incomplete line")
             stream.seek(0)
             header = _header(stream)
+            if require_full and header != FULL_HEADER:
+                raise ValueError("use a fresh reference CSV path to record RPM, throttle and steering")
             stream.seek(0, 2)
         else:
             header = FULL_HEADER

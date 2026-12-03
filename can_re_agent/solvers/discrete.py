@@ -32,6 +32,8 @@ class CandidateMatch:
     signature_type: SignatureType
     confidence: float
 
+    returned_to_baseline: bool = False
+
     @property
     def arbitration_id(self) -> int:
         return self.message_key.arbitration_id
@@ -83,7 +85,7 @@ def _periodic_quality(runs: list[_Run], index: int, cadence: float) -> float:
 
 def _best_signature(
     runs: list[_Run], width: int, confirmation: UserConfirmation, min_hold_s: float, cadence: float
-) -> tuple[SignatureType, float] | None:
+) -> tuple[SignatureType, float, bool] | None:
     # Keep the pre-prompt reference while transient switch readings settle.
     # Preserve pulse trains that already exhibit a periodic signature.
     onset = next((i for i in range(1, len(runs)) if runs[i].first >= confirmation.prompted_at), None)
@@ -153,8 +155,19 @@ def _best_signature(
         # Prefer a settled starting state and a transition near the guided cue.
         delay = active.first - confirmation.prompted_at
         score = strength + 0.10 * min(before.duration / min_hold_s, 1) + 0.07 / (1 + delay)
+        returned = (width == 1 and kind == SignatureType.STEP_AND_HOLD
+                    and following is runs[-1] and following.value == runs[0].value
+                    and (i == 1 or i == corrected_onset) and following.duration >= min_hold_s)
+        if returned:
+            score = 0.94 + 0.05 / (1 + delay)
+            if following.first > confirmation.confirmed_at + cadence:
+                score -= 0.04
+        if width == 1 and kind == SignatureType.STEP_AND_HOLD and not returned:
+            score -= 0.08
+        if kind == SignatureType.BRIEF_PULSE and (i != 1 or following is not runs[-1]):
+            score -= 0.14
         if best is None or score > best[1]:
-            best = (kind, score)
+            best = (kind, score, returned)
     return best
 
 
@@ -176,8 +189,8 @@ def _match_segment(
             runs = _runs(times, words, start, mask)
             match = _best_signature(runs, width, confirmation, min_hold_s, cadence)
             if match:
-                kind, score = match
-                yield CandidateMatch(key, start, width, kind, score)
+                kind, score, returned = match
+                yield CandidateMatch(key, start, width, kind, score, returned)
 
 
 def _discrete_exclusions(baseline: MessageBaseline | None) -> int:

@@ -1,7 +1,7 @@
 """Defaults for CAN ingestion and signal analysis."""
 
 SOCKETCAN_CHANNEL = "vcan0"
-FRAME_BUFFER_CAPACITY = 10_000
+FRAME_BUFFER_CAPACITY = 100_000
 RECEIVE_TIMEOUT_S = 0.1
 
 BASELINE_MIN_SAMPLES = 8

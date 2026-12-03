@@ -29,6 +29,7 @@ class ContinuousCandidate:
     lag_ms: int
     normalized_variation: float
     score: float
+    static_lsb: bool = False
 
 
 @dataclass
@@ -97,6 +98,7 @@ def _fit(raw, grid, min_r_squared):
 def _scan(key, payloads, excluded, grid, max_bits, min_r_squared):
     for order in ("little", "big"):
         bits = np.unpackbits(payloads, axis=1, bitorder=order)
+        varying = np.ptp(bits, axis=0).astype(bool)
         blocked = np.unpackbits(np.frombuffer(excluded, dtype=np.uint8), bitorder=order)
         for start in range(bits.shape[1]):
             raw = np.zeros(len(payloads), dtype=np.int64)
@@ -109,6 +111,8 @@ def _scan(key, payloads, excluded, grid, max_bits, min_r_squared):
                     raw |= bit << (width - 1)
                 else:
                     raw = (raw << 1) | bit
+                if width >= 8 and (not varying[start:start + 8].any() or not varying[position - 7:position + 1].any()):
+                    continue
                 if width < 2 or raw.min() == raw.max():
                     continue
                 signed = np.where(raw >= 1 << (width - 1), raw - (1 << width), raw)
@@ -116,7 +120,9 @@ def _scan(key, payloads, excluded, grid, max_bits, min_r_squared):
                 for is_signed, values in ((False, raw), (True, signed)):
                     fit = _fit(values, grid, min_r_squared)
                     if fit is not None:
-                        yield ContinuousCandidate(key, start_bit, width, order + "_endian", is_signed, *fit)
+                        lsb = start if order == "little" else position
+                        yield ContinuousCandidate(key, start_bit, width, order + "_endian", is_signed,
+                                                  *fit, static_lsb=not varying[lsb])
 
 
 def _rank(candidate: ContinuousCandidate):
@@ -124,7 +130,8 @@ def _rank(candidate: ContinuousCandidate):
     aligned = first == (0 if candidate.byte_order == "little_endian" else 7)
     conventional = aligned and candidate.bit_length in (8, 16, 32)
     key = candidate.message_key
-    return (-round(candidate.score, 12), not conventional, candidate.bit_length, candidate.is_signed,
+    return (-round(candidate.score, 3), candidate.static_lsb, -round(candidate.r_squared, 10), not conventional,
+            candidate.bit_length not in (8, 12, 16, 32), candidate.bit_length, candidate.is_signed,
             abs(candidate.lag_ms), key.arbitration_id, key.is_extended_id, key.dlc, key.is_fd,
             candidate.start_bit, candidate.byte_order)
 

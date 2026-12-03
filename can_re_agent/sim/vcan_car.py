@@ -61,18 +61,15 @@ class Vehicle:
         drive = elapsed - self.drive_start
         if 0 <= drive < 20:
             # Half-cosine velocity ramps have zero acceleration at each join.
-            if drive < 7:
-                phase = math.pi * drive / 7
-                speed = 7 * (1 - math.cos(phase))
-                accel = math.pi * math.sin(phase)
-                pedal = 65 * math.sin(phase)
-            elif drive < 13:
-                speed = 14
-            else:
-                phase = math.pi * (drive - 13) / 7
-                speed = 7 * (1 + math.cos(phase))
-                accel = -math.pi * math.sin(phase)
-                brake = True
+            for start, stop, low, high in ((0, 6, 0, 12), (6, 10, 12, 5),
+                                           (10, 15, 5, 14), (15, 20, 14, 0)):
+                if drive < stop:
+                    phase = math.pi * (drive - start) / (stop - start)
+                    speed = low + (high - low) * (1 - math.cos(phase)) / 2
+                    accel = (high - low) * math.pi * math.sin(phase) / (2 * (stop - start))
+                    pedal = 18 * max(0, accel)
+                    brake = high < low
+                    break
             if 5 < drive < 15:
                 phase = math.pi * (drive - 5) / 10
                 angle = 60 * math.sin(2 * phase) * math.sin(phase)
@@ -114,6 +111,14 @@ class Traffic:
         self.decoys = layout.decoys
         self.counts = dict.fromkeys((ecu.arbitration_id for ecu in self.decoys), 0)
 
+    def transmit(self, bus, vehicle, tick, elapsed, timestamp, append):
+        values, ref = vehicle.sample(elapsed, timestamp)
+        for frame in self.frames(tick, elapsed, timestamp, values):
+            bus.send(frame, timeout=0.05)
+        if append and tick % 2 == 0:
+            append(ref)
+        return values, ref
+
     def frames(self, tick, elapsed, timestamp, values):
         for rate, message in self.core:
             if tick % (100 // rate) == 0:
@@ -153,12 +158,7 @@ def _run(bus, layout, append, screen=None):
                     return
                 vehicle.control(action, elapsed)
                 key = screen.getch()
-        timestamp = time.time()
-        values, ref = vehicle.sample(elapsed, timestamp)
-        for frame in traffic.frames(tick, elapsed, timestamp, values):
-            bus.send(frame, timeout=0.05)
-        if append and tick % 2 == 0:
-            append(ref)
+        values, ref = traffic.transmit(bus, vehicle, tick, elapsed, time.time(), append)
         if screen is not None and elapsed >= next_render:
             remaining = max(0, 20 - (elapsed - vehicle.drive_start))
             lines = (
@@ -207,7 +207,7 @@ def main(argv=None):
         parser.error("reference CSV and truth JSON require distinct paths")
     layout = generate_layout(args.seed)
     try:
-        with open_bus(args.channel) as bus, reference_writer(args.reference_csv) as append:
+        with open_bus(args.channel) as bus, reference_writer(args.reference_csv, require_full=True) as append:
             args.truth_out.write_text(json.dumps(layout.truth(), indent=2) + "\n", encoding="utf-8")
             if sys.stdin.isatty() and sys.stdout.isatty():
                 import curses
