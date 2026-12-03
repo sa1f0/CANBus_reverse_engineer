@@ -62,8 +62,10 @@ class Layout:
 def _calibration(name, rng):
     # Discrete physical values remain 0/1 or P/R/N/D = 0/1/2/3.
     if name in ("speed", "neutral_rpm", "steering", "throttle"):
-        scales = {"speed": (0.002, 0.005, 0.01), "neutral_rpm": (0.125, 0.25, 0.5),
-                  "steering": (0.02, 0.05, 0.1), "throttle": (0.05, 0.1, 0.125)}
+        # The 14 m/s speed peak needs all 16 unsigned bits. At each steering
+        # resolution, ±400 degrees exceeds signed 15-bit range and fits in 16.
+        scales = {"speed": (0.00025, 0.00032, 0.0004), "neutral_rpm": (0.125, 0.25, 0.5),
+                  "steering": (0.014, 0.0175, 0.02), "throttle": (0.05, 0.1, 0.125)}
         scale = rng.choice(scales[name])
         return (12 if name == "throttle" else 16), scale, -rng.randint(1, 200) * scale
     width = 2 if name == "gear_selector" else 1
@@ -88,7 +90,13 @@ def generate_layout(seed=None):
         for name in names:
             width, scale, offset = _calibration(name, rng)
             order = rng.choice(("little_endian", "big_endian"))
-            start, mask = rng.choice([(s, m) for s, m in _positions(width, order) if not used & m])
+            if name == "gear_selector":
+                # The guided trial interprets the observed states as P/R/N/D = 0/1/2/3.
+                order, scale, offset = "little_endian", 1, 0
+                positions = [(s, m) for s, m in _positions(width, order) if s % 8 == 0]
+            else:
+                positions = _positions(width, order)
+            start, mask = rng.choice([(s, m) for s, m in positions if not used & m])
             used |= mask
             signals[name] = Field(frame_id, start, width, order, name == "steering", scale, offset)
 

@@ -95,6 +95,22 @@ class PhaseFiveTests(unittest.TestCase):
                     footprint = Message(1, "Field", 3, [signal]).encode({"x": (1 << candidate.bit_length) - 1})
                     self.assertFalse(any(b & ~allowed for b, allowed in zip(footprint, physical_mask)))
 
+    def test_motorola_rpm_retains_the_observed_low_bit(self):
+        # The adjacent byte-aligned interpretation at start 7 loses one bit.
+        encoder = Message(0x317, "Motor", 4, [Signal("rpm", 6, 16, byte_order="big_endian")])
+        frames, truth = [], []
+        for i in range(160):
+            raw = round(8190 + 47 * math.sin(i / 12))
+            frames.append(replace(self.frames[0], arbitration_id=encoder.frame_id, dlc=4,
+                                  timestamp=i / 20, data=encoder.encode({"rpm": raw})))
+            truth.append(SpeedSample(i / 20, raw * 0.25))
+        matches = match_continuous(frames, {}, truth)
+        candidates = [m for m in matches if m.byte_order == "big_endian" and not m.is_signed
+                      and m.bit_length == 16 and m.start_bit in (6, 7)]
+        self.assertEqual([m.start_bit for m in candidates], [6, 7])
+        self.assertGreater(candidates[1].r_squared, 0.999)
+        self.assertAlmostEqual(candidates[0].scale, 0.25)
+
     def test_flat_or_disjoint_reference_has_no_fit(self):
         for values in ([replace(s, speed_mps=0) for s in self.speed],
                        [replace(s, timestamp=s.timestamp + 60) for s in self.speed]):

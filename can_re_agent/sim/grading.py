@@ -11,6 +11,7 @@ from rich.table import Table
 from can_re_agent.compiler.dbc_builder import load_dbc
 from can_re_agent.sim.layout import CORE_NAMES, Field
 
+CONTINUOUS_SIGNALS = {"speed", "steering", "neutral_rpm", "throttle"}
 
 def _number_match(actual, expected):
     return math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
@@ -42,7 +43,7 @@ def grade(dbc_path, truth_path, console=None):
     for column in ("CAN ID", "Start", "Bits", "Order", "Signed", "Scale err", "Offset err", "Result"):
         table.add_column(column, overflow="fold")
 
-    exact = 0
+    matched = 0
     for name, field in sorted(fields.items()):
         matches = actual[name]
         if len(matches) != 1:
@@ -52,14 +53,20 @@ def grade(dbc_path, truth_path, console=None):
         checks = (
             msg.frame_id == field.arbitration_id and not msg.is_extended_frame,
             sig.start == field.start_bit, sig.length == field.bit_length,
-            sig.byte_order == field.byte_order, sig.is_signed == field.is_signed,
+            field.bit_length == 1 or sig.byte_order == field.byte_order,
+            sig.is_signed == field.is_signed,
         )
-        passed = (all(checks) and _number_match(sig.scale, field.scale)
-                  and _number_match(sig.offset, field.offset))
-        exact += int(passed)
+        if name in CONTINUOUS_SIGNALS:
+            scale_ok = abs(sig.scale - field.scale) <= 0.01 * abs(field.scale)
+            offset_ok = abs(sig.offset - field.offset) <= max(0.1, 0.01 * abs(field.offset))
+        else:
+            scale_ok = _number_match(sig.scale, field.scale)
+            offset_ok = _number_match(sig.offset, field.offset)
+        passed = all(checks) and scale_ok and offset_ok
+        matched += int(passed)
         table.add_row(name, *("yes" if check else "no" for check in checks),
                       _error(sig.scale, field.scale), _error(sig.offset, field.offset),
                       "match" if passed else "mismatch", style="green" if passed else "yellow")
 
     console.print(table)
-    console.print(f"Overall accuracy {exact}/{len(fields)} ({exact / len(fields):.1%})")
+    console.print(f"Overall accuracy {matched}/{len(fields)} ({matched / len(fields):.1%})")

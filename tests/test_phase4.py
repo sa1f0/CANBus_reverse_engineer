@@ -35,6 +35,15 @@ class PhaseFourTests(unittest.TestCase):
             self.assertEqual(mask & (((1 << match.bit_length) - 1) << match.start_bit), 0)
         return matches
 
+    def test_returned_switch_strictly_outranks_one_way_drift(self):
+        template = self.listener.snapshot().frames[0]
+        frames = [replace(template, timestamp=i / 20, dlc=1,
+                          data=bytes([(i >= 40) | ((48 <= i < 72) << 1)])) for i in range(150)]
+        matches = match_discrete(frames, {}, UserConfirmation("door", 2, 3.4))
+        steps = [m for m in matches if m.signature_type == Sig.STEP_AND_HOLD and m.bit_length == 1]
+        self.assertEqual([m.start_bit for m in steps], [1, 0])
+        self.assertGreater(steps[0].confidence, steps[1].confidence)
+
     def test_brake_step_with_late_user_confirmation(self):
         confirmed = self.brake_on + 1.8
         matches = self.matches(7.4, confirmed - 100)

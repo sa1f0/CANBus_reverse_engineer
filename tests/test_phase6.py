@@ -1,7 +1,9 @@
 """End-to-end guided and passive discovery on seeded CAN replay."""
 
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 
@@ -27,8 +29,10 @@ class Replay:
 
     def feed(self, action, start, count):
         def scenario(t, base):
-            if action == "confounded":
+            if action in ("confounded", "confounded_indicator"):
                 door = demo_measurements("door_open", t, base)
+                if action == "confounded_indicator":
+                    return replace(door, left_blinker_on=door.door_open)
                 return replace(door, brake_pressed=door.door_open)
             if action in ("steady_left", "steady_right"):
                 idle = demo_measurements("idle", t, base)
@@ -79,6 +83,31 @@ class Replay:
 
 
 class PhaseSixTests(unittest.TestCase):
+    def test_countdown_intersects_door_candidates_across_exactly_two_attempts(self):
+        replay = Replay()
+        now = 100.0
+        actions = iter(("confounded", "confounded_indicator"))
+
+        def wait_until(end):
+            nonlocal now
+            now = max(now, end)
+
+        def delay(seconds):
+            if seconds == 4:
+                replay.feed(next(actions), now - 2, 215)
+            wait_until(now + seconds)
+
+        prompts = UserPromptAdapter(clock=lambda: now, countdown=4, delay=delay,
+                                    read_input=lambda text: "" if "Open one closed door" in text else "s")
+        replay.agent.wait_until = wait_until
+        with redirect_stdout(io.StringIO()):
+            report = replay.agent.run_stationary(100, 102, prompts, stationary=lambda: True)
+        attempts = [a for a in report.attempts if a.action == "door_open"]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual({f.start_bit for f in attempts[0].alternatives}, {8, 10})
+        self.assertEqual([f.start_bit for f in attempts[1].alternatives], [10])
+        self.assertEqual(report.high_confidence["door_open"].candidate.start_bit, 10)
+
     def test_complete_offline_session_recovers_fields_and_verifies_polarity(self):
         replay = Replay()
         guided = replay.stationary()

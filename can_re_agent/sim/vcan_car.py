@@ -61,8 +61,8 @@ class Vehicle:
         drive = elapsed - self.drive_start
         if 0 <= drive < 20:
             # Half-cosine velocity ramps have zero acceleration at each join.
-            for start, stop, low, high in ((0, 6, 0, 12), (6, 10, 12, 5),
-                                           (10, 15, 5, 14), (15, 20, 14, 0)):
+            for start, stop, low, high in ((0, 6, 0, 12), (6, 10, 12, 2),
+                                           (10, 15, 2, 14), (15, 20, 14, 0)):
                 if drive < stop:
                     phase = math.pi * (drive - start) / (stop - start)
                     speed = low + (high - low) * (1 - math.cos(phase)) / 2
@@ -70,9 +70,10 @@ class Vehicle:
                     pedal = 18 * max(0, accel)
                     brake = high < low
                     break
-            if 5 < drive < 15:
-                phase = math.pi * (drive - 5) / 10
-                angle = 60 * math.sin(2 * phase) * math.sin(phase)
+            if 7 < drive < 13:
+                # Turn through both directions during the slow part of the maneuver.
+                phase = math.tau * (drive - 7) / 6
+                angle = 400 * math.sin(phase) ** 3
             rpm += 65 * speed + 10 * pedal
         else:
             rev = elapsed - self.rev_start
@@ -82,7 +83,7 @@ class Vehicle:
                 rpm += 2300 * math.sin(math.pi * rev / 4) ** 2
             sweep = elapsed - self.sweep_start
             if 0 <= sweep < 4:
-                angle = 120 * math.sin(math.tau * sweep / 4)
+                angle = 400 * math.sin(math.tau * sweep / 4)
         yaw = math.degrees(speed / 2.7 * math.tan(math.radians(angle / 15)))
         ref = ReferenceSample(timestamp, speed, accel, yaw, rpm, pedal, angle)
         blink = (elapsed - self.indicator_start) % 0.8 < 0.4

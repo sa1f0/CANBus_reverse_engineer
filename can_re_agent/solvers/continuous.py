@@ -130,7 +130,7 @@ def _rank(candidate: ContinuousCandidate):
     aligned = first == (0 if candidate.byte_order == "little_endian" else 7)
     conventional = aligned and candidate.bit_length in (8, 16, 32)
     key = candidate.message_key
-    return (-round(candidate.score, 3), candidate.static_lsb, -round(candidate.r_squared, 10), not conventional,
+    return (-round(candidate.score, 5), candidate.static_lsb, -round(candidate.r_squared, 10), not conventional,
             candidate.bit_length not in (8, 12, 16, 32), candidate.bit_length, candidate.is_signed,
             abs(candidate.lag_ms), key.arbitration_id, key.is_extended_id, key.dlc, key.is_fd,
             candidate.start_bit, candidate.byte_order)

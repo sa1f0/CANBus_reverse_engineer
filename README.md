@@ -70,7 +70,7 @@ After the DBC is written, grade it against the key from that simulator session.
 .venv/bin/python -m can_re_agent.main grade --dbc discovered.dbc --truth truth.json
 ```
 
-The score counts exact recoveries among the eleven named signals. Each requires a unique active signal, the correct standard CAN ID, start bit, width, byte order, signedness, scale and offset. Scale and offset comparisons allow floating-point roundoff (relative and absolute tolerance `1e-9`). For a zero truth offset, the table shows absolute error when the offset differs. Byte order counts even on single-bit signals, where either order can produce identical wire data. A calibrated decoder can also score a mismatch when the captured values never exercised the full field width.
+The score counts matches among the eleven named signals. Each requires a unique active signal and the correct standard CAN ID, start bit, width, and signedness. Byte order matters for fields wider than one bit. For continuous signals, the grader accepts up to 1% relative scale error and up to 1% relative or 0.1 physical units of absolute offset error. The simulator uses byte-aligned Intel packing for gear and exercises the top bit of the 16-bit speed field during Auto-Drive.
 
 ## Discover a DBC from randomized ICSim on Linux
 

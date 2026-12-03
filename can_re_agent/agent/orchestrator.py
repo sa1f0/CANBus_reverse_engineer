@@ -175,7 +175,9 @@ def _switch_fields(trial, frames, baseline, event, previous=()):
                 continue
         if not gear and len(values[t < event.prompted_at]) and values[t < event.prompted_at][-1] == 1:
             f = replace(f, scale=-1, offset=1)
-        if fields and f.score < fields[0].score - 0.05:
+        # On a retry, retain every reproduced location that passed the signature
+        # checks. A small timing advantage cannot disambiguate repeated bits.
+        if not previous and fields and f.score < fields[0].score - 0.05:
             break
         if not any(f.overlaps(other) for other in fields):
             fields.append(f)
@@ -297,6 +299,8 @@ class Orchestrator:
             instruction = trial.instruction
             if attempt:
                 instruction = f"{reason}. Reset the starting state. Repeat only this action. {instruction}"
+                if previous and trial.signatures == (Sig.STEP_AND_HOLD,) and trial.name != "gear_selector":
+                    instruction += " Vary the hold duration and return the control to its starting state."
             event = prompts.confirm(trial.name, instruction)
             if event is None:
                 reason = "User did not confirm this trial"
@@ -331,9 +335,10 @@ class Orchestrator:
             else:
                 fields = _switch_fields(trial, frames, self.baseline, event, previous)
             # A missed action has no candidate evidence. Intersect every nonempty attempt.
-            if previous and fields:
-                previous_layouts = {p.layout for p in previous}
-                fields = [f for f in fields if f.layout in previous_layouts]
+            if previous:
+                if trial.channel:
+                    previous_layouts = {p.layout for p in previous}
+                    fields = [f for f in fields if f.layout in previous_layouts]
                 if not fields:
                     sweep_issue = "Retry did not reproduce any of the original candidate fields"
             if not fields:

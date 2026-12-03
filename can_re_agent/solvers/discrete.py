@@ -163,7 +163,8 @@ def _best_signature(
             if following.first > confirmation.confirmed_at + cadence:
                 score -= 0.04
         if width == 1 and kind == SignatureType.STEP_AND_HOLD and not returned:
-            score -= 0.08
+            # A periodic sender with an observed, settled return scores >= 0.90.
+            score = min(0.89, score - 0.08)
         if kind == SignatureType.BRIEF_PULSE and (i != 1 or following is not runs[-1]):
             score -= 0.14
         if best is None or score > best[1]:
@@ -245,12 +246,13 @@ def _match_sparse(
             if 0 < elapsed < 0.5:
                 kind, score = SignatureType.BRIEF_PULSE, 0.65
             elif elapsed >= min_hold_s:
-                kind, score = SignatureType.STEP_AND_HOLD, 0.55
+                kind, score = SignatureType.STEP_AND_HOLD, 0.65
             else:
                 continue
         else:
             continue
-        yield CandidateMatch(key, bit, 1, kind, score)
+        returned = kind == SignatureType.STEP_AND_HOLD and len(changes) == 2
+        yield CandidateMatch(key, bit, 1, kind, score, returned)
 
 
 def match_discrete(

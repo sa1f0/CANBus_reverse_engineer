@@ -43,8 +43,12 @@ class SimulatorTests(unittest.TestCase):
             fields = [layout.signals[name] for layout in layouts]
             self.assertGreater(len({f.arbitration_id for f in fields}), 1)
             self.assertGreater(len({f.start_bit for f in fields}), 1)
-            self.assertEqual({f.byte_order for f in fields}, {"little_endian", "big_endian"})
-            self.assertGreater(len({(f.scale, f.offset) for f in fields}), 1)
+            if name == "gear_selector":
+                self.assertTrue(all(f.start_bit % 8 == 0 and f.byte_order == "little_endian"
+                                    and (f.scale, f.offset) == (1, 0) for f in fields))
+            else:
+                self.assertEqual({f.byte_order for f in fields}, {"little_endian", "big_endian"})
+                self.assertGreater(len({(f.scale, f.offset) for f in fields}), 1)
         for layout in layouts:
             Database(messages=[m for _, m in layout.messages()], strict=True)
             self.assertEqual(set(layout.signals), CORE_NAMES)
@@ -105,10 +109,17 @@ class SimulatorTests(unittest.TestCase):
         vehicle.control("r", 2)
         vehicle.control("s", 2)
         self.assertGreater(decode(3)[0]["neutral_rpm"], 1500)
-        self.assertGreater(decode(3)[0]["steering"], 0)
-        self.assertLess(decode(5)[0]["steering"], 0)
+        steering = layout.signals["steering"]
+
+        def check_steering_range(angles):
+            counts = [round((angle - steering.offset) / steering.scale) for angle in angles]
+            self.assertLess(min(counts), -(1 << 14))
+            self.assertGreaterEqual(max(counts), 1 << 14)
+
+        check_steering_range([decode(3)[0]["steering"], decode(5)[0]["steering"]])
         vehicle.control("a", 10)
         moving = [decode(10 + i / 10) for i in range(201)]
+        check_steering_range([data["steering"] for data, _ in moving])
         self.assertEqual(moving[-1][1].speed_mps, 0)
         self.assertGreater(max(ref.speed_mps for _, ref in moving), 10)
         self.assertTrue(any(data["brake_switch"] and ref.longitudinal_accel_mps2 < -1 for data, ref in moving))
@@ -162,11 +173,16 @@ class SimulatorTests(unittest.TestCase):
                 self.assertAlmostEqual(raw * rpm["scale"] + rpm["offset"], ref.engine_rpm, delta=rpm["scale"] / 2)
 
     def test_randomized_vehicle_discovery_with_25_decoys(self):
-        layout = generate_layout(42)
+        for seed in (42, 68, 69):
+            with self.subTest(seed=seed):
+                self._check_discovery(seed)
+
+    def _check_discovery(self, seed):
+        layout = generate_layout(seed)
         self.assertEqual(len(layout.decoys), 25)
         vehicle, traffic = sim.Vehicle(), sim.Traffic(layout)
         listener = CanListener()
-        reference = self.directory / "live_ref.csv"
+        reference = self.directory / f"live_ref_{seed}.csv"
         tick = 0
         scripts = {
             "door_open": [(20, "d"), (210, "d")], "lock": [(35, "l")], "unlock": [(40, "u")],
@@ -218,7 +234,10 @@ class SimulatorTests(unittest.TestCase):
         with patch.object(sys, "argv", ["main", "grade", "--dbc", str(dbc), "--truth", str(truth)]):
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(main.main(), 0)
-        self.assertTrue("11/11 (100.0%)" in output.getvalue(), output.getvalue())
+        self.assertFalse(report.flagged, report.flagged)
+        self.assertIn("11/11 (100.0%)", output.getvalue(),
+                      str(report.high_confidence["speed"]) + "\n" + output.getvalue())
+        print(f"Seed {seed}: {output.getvalue().splitlines()[-1]}")
 
     def test_grade_command_scores_exact_missing_and_miscalibrated_signals(self):
         layout = generate_layout(7)
